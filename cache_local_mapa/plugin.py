@@ -21,10 +21,10 @@ from qgis.PyQt.QtWidgets import (
     QListWidget, QListWidgetItem, QMessageBox, QToolBar, QVBoxLayout)
 from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import (
-    Qgis, QgsApplication, QgsDataSourceUri, QgsFeatureRequest, QgsMapLayer,
-    QgsMessageLog, QgsProject, QgsReadWriteContext, QgsRenderContext,
-    QgsSettings, QgsTask, QgsVectorFileWriter, QgsVectorFileWriterTask,
-    QgsVectorLayer)
+    Qgis, QgsApplication, QgsDataSourceUri, QgsFeature, QgsFeatureRequest,
+    QgsMapLayer, QgsMessageLog, QgsProject, QgsReadWriteContext,
+    QgsRenderContext, QgsSettings, QgsTask, QgsVectorFileWriter,
+    QgsVectorFileWriterTask, QgsVectorLayer)
 
 TITULO = 'Cache Local'
 LOCAL, BANCO = 'local', 'banco'
@@ -37,6 +37,12 @@ GW_CONSULTA = {
     'GwInfoButton', 'GwSearchButton', 'GwProfileButton', 'GwPrintButton',
     'GwProjectCheckButton', 'GwFlowTraceButton', 'GwFlowExitButton',
     'GwLayerStyleChangeButton',
+}
+
+# Ferramentas de filtro/seletor do Giswater: ao voltar, mesclam as novas
+# feições no cache local sem descartar o que já foi baixado.
+GW_SELETORES = {
+    'GwSelectorButton', 'GwDateSelectorButton', 'GwGo2EpaSelectorButton',
 }
 
 ESTILO = (QgsMapLayer.Symbology | QgsMapLayer.Labeling | QgsMapLayer.Rendering
@@ -117,8 +123,10 @@ class CacheLocalPlugin(QObject):
         self.trava = None
         self.conexoes = {}      # id -> [(sinal, slot)]
         self.sujas = set()      # id de camadas alteradas no banco desde o último cache
+        self.mesclar = set()    # id de camadas para mesclar com a cópia existente
         self.auto_banco = False # True se entrou no banco por gatilho automático
         self.gw_usado = False   # True se ferramenta Giswater foi usada no modo banco
+        self.seletor_usado = False  # True se seletor do Giswater foi usado
         self._ultimo_gw = 0.0
         self.gw_ligados = []
         self._tarefas = []      # referências Python das tarefas em andamento
@@ -274,8 +282,10 @@ class CacheLocalPlugin(QObject):
         self._devolver_tela()
         self._descartar_copias()
         self.sujas.clear()
+        self.mesclar.clear()
         self.auto_banco = False
         self.gw_usado = False
+        self.seletor_usado = False
         self.falhas.clear()
         self.modo = LOCAL
         self.desatualizado = False
@@ -480,8 +490,6 @@ class CacheLocalPlugin(QObject):
             self._falhou(None, dados, 'não foi possível conferir a contagem')
             return
 
-        # Trava no sistema de arquivos, além da trava no QGIS
-        os.chmod(caminho, stat.S_IREAD)
         local = QgsVectorLayer(caminho + '|layername=dados',
                                original.name(), 'ogr')
         if not local.isValid():
@@ -495,6 +503,14 @@ class CacheLocalPlugin(QObject):
                          % (baixadas, total))
             return
 
+        antiga = self.copias.get(lid)
+        if (lid in self.mesclar and antiga and antiga.layer is not None
+                and chave and antiga.campos == campos):
+            self._mesclar_antigas(antiga, local, chave)
+        self.mesclar.discard(lid)
+
+        # Trava no sistema de arquivos, além da trava no QGIS
+        os.chmod(caminho, stat.S_IREAD)
         local.setReadOnly(True)
         local.setCrs(original.crs())
         self._copiar_estilo(original, local)
@@ -509,8 +525,34 @@ class CacheLocalPlugin(QObject):
         if antiga:
             self._descartar(antiga)
         log('%s: %d feições em %.1f s'
-            % (original.name(), baixadas, time.time() - hora))
+            % (original.name(), local.featureCount(), time.time() - hora))
         self._andar_fila()
+
+    @staticmethod
+    def _mesclar_antigas(antiga, local, chave):
+        """Copia para o novo GeoPackage as feições antigas que não vieram agora."""
+        req_novo = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        req_novo.setSubsetOfAttributes([chave], local.fields())
+        chaves_novas = {str(f[chave]) for f in local.getFeatures(req_novo)}
+
+        campos_dest = local.fields()
+        mapa = [(i, campos_dest.at(i).name()) for i in range(campos_dest.count())
+                if campos_dest.at(i).name() != '_cache_fid'
+                and antiga.layer.fields().indexOf(campos_dest.at(i).name()) >= 0]
+
+        adicionadas = []
+        for f in antiga.layer.getFeatures():
+            if str(f[chave]) in chaves_novas:
+                continue
+            nova = QgsFeature(campos_dest)
+            nova.setGeometry(f.geometry())
+            for idx_dest, nome in mapa:
+                nova.setAttribute(idx_dest, f[nome])
+            adicionadas.append(nova)
+
+        if adicionadas:
+            local.dataProvider().addFeatures(adicionadas)
+            local.updateExtents()
 
     def _falhou(self, tarefa, dados, motivo):
         self._esquecer(tarefa)
@@ -692,10 +734,11 @@ class CacheLocalPlugin(QObject):
     def _ligar_giswater(self):
         """Liga os botões do Giswater (identificados pela propriedade gw_name)."""
         vivos = []
-        for ac, marca in self.gw_ligados:
+        for item in self.gw_ligados:
+            ac, marca, slot = item
             try:
                 if ac.property('cache_local') == marca:
-                    vivos.append((ac, marca))
+                    vivos.append(item)
             except RuntimeError:
                 pass  # o Giswater destruiu este botão
         self.gw_ligados = vivos
@@ -709,33 +752,38 @@ class CacheLocalPlugin(QObject):
                     continue
                 marca = id(self)
                 ac.setProperty('cache_local', marca)
-                ac.triggered.connect(self._botao_gw)
+                slot = partial(self._botao_gw, nome)
+                ac.triggered.connect(slot)
                 # "pressed" chega antes do clique, portanto antes do Giswater
                 botao = barra.widgetForAction(ac)
                 if botao is not None and hasattr(botao, 'pressed'):
-                    botao.pressed.connect(self._botao_gw)
-                self.gw_ligados.append((ac, marca))
+                    botao.pressed.connect(slot)
+                self.gw_ligados.append((ac, marca, slot))
         if self.ativo and self.modo == BANCO and self.auto_banco:
             self._verificar_volta_auto()
 
     def _desligar_giswater(self):
-        for ac, _marca in self.gw_ligados:
+        for ac, _marca, slot in self.gw_ligados:
             try:
                 ac.setProperty('cache_local', None)
-                self._desligar(ac.triggered, self._botao_gw)
+                self._desligar(ac.triggered, slot)
                 for w in ac.associatedWidgets():
                     if isinstance(w, QToolBar):
                         botao = w.widgetForAction(ac)
                         if botao is not None:
-                            self._desligar(botao.pressed, self._botao_gw)
+                            self._desligar(botao.pressed, slot)
             except RuntimeError:
                 pass
         self.gw_ligados = []
 
-    def _botao_gw(self, *_):
+    def _botao_gw(self, nome='', *_):
         self._ultimo_gw = time.monotonic()
-        self.gw_usado = True
-        self.entrar_banco('ferramenta do Giswater aberta')
+        if nome in GW_SELETORES:
+            self.seletor_usado = True
+            self.entrar_banco('seletor do Giswater aberto')
+        else:
+            self.gw_usado = True
+            self.entrar_banco('ferramenta do Giswater aberta')
 
     def _ferramenta_trocada(self, nova, anterior=None):
         """Cobre ferramentas de mapa abertas por atalho ou por outro diálogo."""
@@ -815,14 +863,24 @@ class CacheLocalPlugin(QObject):
         if self.gw_usado:
             # Ferramenta do Giswater pode alterar tabelas direto via SQL
             self._descartar_copias()
+            self.mesclar.clear()
         else:
             for lid in self.sujas:
                 copia = self.copias.pop(lid, None)
                 if copia:
                     self._descartar(copia)
+            if self.seletor_usado:
+                excluidas = self._excluidas()
+                alvo = [lid for lid, layer in QgsProject.instance().mapLayers().items()
+                        if eh_postgis(layer) and lid not in excluidas]
+                self.mesclar.update(lid for lid in alvo if lid in self.copias)
+                for lid in alvo:
+                    if lid not in self.baixando and lid not in self.fila:
+                        self.fila.append(lid)
         self.sujas.clear()
         self.auto_banco = False
         self.gw_usado = False
+        self.seletor_usado = False
         self.modo = LOCAL
         self.falhas.clear()
         self.desatualizado = False
