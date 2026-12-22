@@ -49,7 +49,7 @@ jobs:
 
           plugins = ET.Element('plugins')
           pl = ET.SubElement(plugins, 'pyqgis_plugin', {
-              'name': g.get('name', 'Cache Local do Mapa'),
+              'name': g.get('name', 'CacheGiswater'),
               'version': ver,
           })
           campos = {

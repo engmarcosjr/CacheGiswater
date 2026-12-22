@@ -26,7 +26,7 @@ from qgis.core import (
     QgsRenderContext, QgsSettings, QgsTask, QgsVectorFileWriter,
     QgsVectorFileWriterTask, QgsVectorLayer)
 
-TITULO = 'Cache Local'
+TITULO = 'CacheGiswater'
 LOCAL, BANCO = 'local', 'banco'
 MAX_SIMULTANEOS = 3
 MAX_SELECAO = 5000
@@ -135,7 +135,7 @@ class CacheLocalPlugin(QObject):
 
     def initGui(self):
         icone = QIcon(os.path.join(os.path.dirname(__file__), 'icon.svg'))
-        self.barra = self.iface.addToolBar('Cache Local do Mapa')
+        self.barra = self.iface.addToolBar('CacheGiswater')
         self.barra.setObjectName('CacheLocalMapa')
 
         self.rotulo = QLabel()
@@ -156,7 +156,7 @@ class CacheLocalPlugin(QObject):
 
         for ac in (self.ac_atualizar, self.ac_modo, self.ac_config):
             self.barra.addAction(ac)
-            self.iface.addPluginToMenu('Cache Local do Mapa', ac)
+            self.iface.addPluginToMenu('CacheGiswater', ac)
 
         # Agrupa várias mudanças de estilo em uma sincronização só
         self.estilos_pendentes = set()
@@ -195,7 +195,7 @@ class CacheLocalPlugin(QObject):
             self._desligar(sinal, slot)
         self.desativar()
         for ac in (self.ac_atualizar, self.ac_modo, self.ac_config):
-            self.iface.removePluginMenu('Cache Local do Mapa', ac)
+            self.iface.removePluginMenu('CacheGiswater', ac)
         self.barra.deleteLater()
 
     @staticmethod
@@ -917,7 +917,7 @@ class CacheLocalPlugin(QObject):
 
     def configurar(self, *_):
         dlg = QDialog(self.iface.mainWindow())
-        dlg.setWindowTitle('Cache Local do Mapa')
+        dlg.setWindowTitle('CacheGiswater')
         caixa = QVBoxLayout(dlg)
         auto = QCheckBox('Ligar sozinho ao abrir projetos PostGIS')
         auto.setChecked(QgsSettings().value(
