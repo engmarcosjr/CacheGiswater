@@ -24,10 +24,10 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout)
 from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import (
-    Qgis, QgsApplication, QgsDataSourceUri, QgsFeature, QgsFeatureRequest,
-    QgsGeometry, QgsMapLayer, QgsMessageLog, QgsProject, QgsReadWriteContext,
-    QgsRenderContext, QgsSettings, QgsTask, QgsVectorFileWriter,
-    QgsVectorFileWriterTask, QgsVectorLayer)
+    Qgis, QgsApplication, QgsCoordinateTransform, QgsDataSourceUri, QgsFeature,
+    QgsFeatureRequest, QgsGeometry, QgsMapLayer, QgsMessageLog, QgsProject,
+    QgsReadWriteContext, QgsRectangle, QgsRenderContext, QgsSettings, QgsTask,
+    QgsVectorFileWriter, QgsVectorFileWriterTask, QgsVectorLayer)
 
 TITULO = 'CacheGiswater'
 REPO_URL = ('https://github.com/engmarcosjr/CacheGiswater/'
@@ -104,7 +104,7 @@ def _fmt_data(val):
     return s or None
 
 
-def contar_no_banco(task, fonte, col_upd=None):
+def contar_no_banco(task, fonte, col_upd=None, retangulo=None):
     """
     Roda em segundo plano: contagem exata, sem estimativa.
 
@@ -117,6 +117,13 @@ def contar_no_banco(task, fonte, col_upd=None):
     camada = QgsVectorLayer(uri.uri(False), 'contagem', 'postgres')
     if not camada.isValid():
         return {'total': -1}
+    if retangulo is not None:
+        req = (QgsFeatureRequest()
+               .setFilterRect(QgsRectangle(*retangulo))
+               .setFlags(QgsFeatureRequest.NoGeometry)
+               .setSubsetOfAttributes([]))
+        total = sum(1 for _ in camada.getFeatures(req))
+        return {'total': total, 'max_upd': None}
     total = camada.dataProvider().featureCount()
     max_upd = None
     if col_upd:
@@ -185,7 +192,7 @@ def buscar_delta_no_banco(task, fonte, chave, col_upd, ultimo_upd,
 
 class Copia:
     def __init__(self, layer, caminho, campos, chave, hora,
-                 ultimo_update=None, coluna_update=None):
+                 ultimo_update=None, coluna_update=None, parcial=False):
         self.layer = layer
         self.caminho = caminho
         self.campos = campos    # None = todos
@@ -193,6 +200,7 @@ class Copia:
         self.hora = hora
         self.ultimo_update = ultimo_update
         self.coluna_update = coluna_update
+        self.parcial = parcial
 
 
 class CacheLocalPlugin(QObject):
@@ -205,6 +213,7 @@ class CacheLocalPlugin(QObject):
         self.ativo = False
         self.copias = {}        # id da camada original -> Copia
         self.fila = []
+        self.fila_completa = []  # downloads completos em segundo plano
         self.baixando = {}      # id -> (caminho do arquivo, tarefa)
         self.falhas = {}        # id -> motivo
         self.geracao = 0
@@ -318,7 +327,7 @@ class CacheLocalPlugin(QObject):
         elif self.modo == BANCO:
             texto, cor = 'EDIÇÃO NO BANCO', '#b3261e'
         else:
-            faltam = len(self.fila) + len(self.baixando)
+            faltam = len(self.fila) + len(self.fila_completa) + len(self.baixando)
             if self.copias:
                 hora = min(c.hora for c in self.copias.values())
                 texto = 'VISUALIZAÇÃO LOCAL ' + time.strftime(
@@ -503,6 +512,8 @@ class CacheLocalPlugin(QObject):
             return
         dados = {}
         for lid, c in self.copias.items():
+            if c.parcial:
+                continue
             layer = QgsProject.instance().mapLayer(lid)
             dados[lid] = {
                 'arquivo': os.path.basename(c.caminho),
@@ -559,15 +570,18 @@ class CacheLocalPlugin(QObject):
             'cache_local_mapa', 'excluidas')[0])
 
     def _enfileirar_todas(self):
-        """Enfileira camadas PostGIS sem cópia ou pendentes de sincronização."""
+        """Prioriza camadas visíveis na tela; ocultas vão para a fila completa."""
         excluidas = self._excluidas()
+        visiveis = {l.id() for l in self.canvas.layers()}
         for lid, layer in QgsProject.instance().mapLayers().items():
             if not eh_postgis(layer) or lid in excluidas or lid in self.falhas:
                 continue
-            if lid in self.baixando or lid in self.fila:
+            if (lid in self.baixando or lid in self.fila
+                    or lid in self.fila_completa):
                 continue
             if lid not in self.copias or lid in self.sync_pendentes:
-                self.fila.append(lid)
+                destino = self.fila if lid in visiveis else self.fila_completa
+                destino.append(lid)
 
     def _aplicar(self, *_):
         """Troca, só na tela, cada camada PostGIS pela cópia correspondente."""
@@ -609,6 +623,21 @@ class CacheLocalPlugin(QObject):
 
     # --------------------------------------------------------- download
 
+    def _extensao_camada(self, layer):
+        """Extensão atual da tela convertida para o CRS da camada."""
+        ext = self.canvas.extent()
+        if ext.isEmpty():
+            return None
+        crs_tela = self.canvas.mapSettings().destinationCrs()
+        if crs_tela.isValid() and layer.crs().isValid() and crs_tela != layer.crs():
+            try:
+                ct = QgsCoordinateTransform(crs_tela, layer.crs(),
+                                            QgsProject.instance())
+                ext = ct.transformBoundingBox(ext)
+            except Exception:
+                return None
+        return None if ext.isEmpty() else ext
+
     def _andar_fila(self):
         while self.fila and len(self.baixando) < MAX_SIMULTANEOS:
             lid = self.fila.pop(0)
@@ -621,10 +650,24 @@ class CacheLocalPlugin(QObject):
                     and copia.ultimo_update and copia.coluna_update):
                 self._sincronizar_delta(layer, copia)
             else:
-                self._baixar(layer)
+                parcial = (copia is None and lid not in self.mesclar
+                           and not self.canvas.extent().isEmpty())
+                self._baixar(layer, parcial=parcial)
+        while not self.fila and self.fila_completa and len(self.baixando) < MAX_SIMULTANEOS:
+            lid = self.fila_completa.pop(0)
+            layer = QgsProject.instance().mapLayer(lid)
+            if not eh_postgis(layer):
+                continue
+            copia = self.copias.get(lid)
+            if (lid in self.sync_pendentes and copia
+                    and lid not in self.mesclar and copia.chave
+                    and copia.ultimo_update and copia.coluna_update):
+                self._sincronizar_delta(layer, copia)
+            else:
+                self._baixar(layer, parcial=False)
         self._mostrar_estado()
 
-    def _baixar(self, layer):
+    def _baixar(self, layer, parcial=False):
         lid = layer.id()
         chave = campo_chave(layer)
         col_upd = coluna_update(layer)
@@ -644,10 +687,21 @@ class CacheLocalPlugin(QObject):
         elif campos is not None:
             op.skipAttributeCreation = True
 
+        retangulo = None
+        if parcial:
+            rect = self._extensao_camada(layer)
+            if rect is not None:
+                op.filterExtent = rect
+                retangulo = (rect.xMinimum(), rect.yMinimum(),
+                             rect.xMaximum(), rect.yMaximum())
+            else:
+                parcial = False
+
         caminho = os.path.join(self.pasta, uuid.uuid4().hex + '.gpkg')
         tarefa = QgsVectorFileWriterTask(layer, caminho, op)
         ger = self.geracao
-        dados = (lid, ger, caminho, campos, chave, time.time(), col_upd)
+        dados = (lid, ger, caminho, campos, chave, time.time(),
+                 col_upd, parcial, retangulo)
         tarefa.writeComplete.connect(
             lambda *_: self._conferir(tarefa, dados))
         tarefa.errorOccurred.connect(
@@ -822,7 +876,8 @@ class CacheLocalPlugin(QObject):
         conta = QgsTask.fromFunction(
             'Conferindo ' + layer.name(), contar_no_banco,
             fonte=layer.source(),
-            col_upd=dados[6],
+            col_upd=None if dados[7] else dados[6],
+            retangulo=dados[8],
             on_finished=lambda erro, res=None:
                 self._instalar(conta, dados, erro, res))
         self._tarefas.append(conta)
@@ -830,7 +885,7 @@ class CacheLocalPlugin(QObject):
 
     def _instalar(self, tarefa, dados, erro, res):
         self._esquecer(tarefa)
-        lid, _ger, caminho, campos, chave, hora, col_upd = dados
+        lid, _ger, caminho, campos, chave, hora, col_upd, parcial, _ret = dados
         total = res.get('total') if res else None
         max_upd = res.get('max_upd') if res else None
         if not self._vigente(dados):
@@ -872,17 +927,21 @@ class CacheLocalPlugin(QObject):
 
         antiga = self.copias.get(lid)
         self.copias[lid] = Copia(local, caminho, campos, chave, hora,
-                                 max_upd, col_upd)
+                                 max_upd, col_upd, parcial=parcial)
         self.baixando.pop(lid, None)
         self.sync_pendentes.discard(lid)
         self.falhas.pop(lid, None)
+        if parcial and lid not in self.fila_completa:
+            self.fila_completa.append(lid)
         self._copiar_selecao(lid)
         self._redesenhar()
         if antiga:
             self._descartar(antiga)
-        self._salvar_manifesto()
-        log('%s: %d feições em %.1f s'
-            % (original.name(), local.featureCount(), time.time() - hora))
+        if not parcial:
+            self._salvar_manifesto()
+        log('%s%s: %d feições em %.1f s'
+            % (original.name(), ' (tela)' if parcial else '',
+               local.featureCount(), time.time() - hora))
         self._andar_fila()
 
     @staticmethod
@@ -931,6 +990,7 @@ class CacheLocalPlugin(QObject):
     def _cancelar_downloads(self):
         self.geracao += 1
         self.fila = []
+        self.fila_completa = []
         tarefas = [t for _c, t in self.baixando.values()]
         self.baixando = {}
         for t in tarefas:
@@ -1064,6 +1124,8 @@ class CacheLocalPlugin(QObject):
             self.falhas.pop(lid, None)
             if lid in self.fila:
                 self.fila.remove(lid)
+            if lid in self.fila_completa:
+                self.fila_completa.remove(lid)
             em_curso = self.baixando.pop(lid, None)
             if em_curso:
                 em_curso[1].cancel()
