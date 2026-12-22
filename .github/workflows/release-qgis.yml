@@ -81,11 +81,13 @@ jobs:
           EOF
 
       - name: Publicar Release no GitHub
-        uses: softprops/action-github-release@v2
-        with:
-          tag_name: ${{ steps.build.outputs.tag }}
-          name: ${{ steps.build.outputs.tag }}
-          make_latest: true
-          files: |
-            ${{ steps.build.outputs.zip_path }}
-            dist/plugins.xml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.build.outputs.tag }}"
+          ZIP="${{ steps.build.outputs.zip_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" dist/plugins.xml --clobber
+          else
+            gh release create "$TAG" "$ZIP" dist/plugins.xml --title "$TAG" --notes "Versão $TAG" --latest
+          fi
