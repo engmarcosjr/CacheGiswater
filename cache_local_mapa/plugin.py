@@ -308,6 +308,13 @@ class CacheLocalPlugin(QObject):
         if s.value(chave + '/url', '') != REPO_URL:
             s.setValue(chave + '/url', REPO_URL)
             s.setValue(chave + '/enabled', True)
+            try:
+                import pyplugin_installer
+                inst = pyplugin_installer.instance()
+                if inst is not None:
+                    inst.repositories.load()
+            except Exception:
+                pass
 
     @staticmethod
     def _desligar(sinal, slot):
