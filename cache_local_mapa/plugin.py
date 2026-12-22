@@ -1,0 +1,832 @@
+# -*- coding: utf-8 -*-
+"""
+Cache Local do Mapa
+
+Regra central: a cópia local serve só para desenhar a tela. As camadas do
+projeto continuam sempre ligadas ao PostGIS. A cópia não é adicionada ao
+projeto, portanto não aparece na árvore, não pode ser ativada nem editada, e
+não existe neste código nenhuma rotina que grave da cópia para o banco.
+"""
+import os
+import shutil
+import stat
+import time
+import uuid
+from functools import partial
+
+from qgis.PyQt.QtCore import QLockFile, QObject, Qt, QTimer
+from qgis.PyQt.QtGui import QIcon
+from qgis.PyQt.QtWidgets import (
+    QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel,
+    QListWidget, QListWidgetItem, QMessageBox, QToolBar, QVBoxLayout)
+from qgis.PyQt.QtXml import QDomDocument
+from qgis.core import (
+    Qgis, QgsApplication, QgsDataSourceUri, QgsFeatureRequest, QgsMapLayer,
+    QgsMessageLog, QgsProject, QgsReadWriteContext, QgsRenderContext,
+    QgsSettings, QgsTask, QgsVectorFileWriter, QgsVectorFileWriterTask,
+    QgsVectorLayer)
+
+TITULO = 'Cache Local'
+LOCAL, BANCO = 'local', 'banco'
+MAX_SIMULTANEOS = 3
+MAX_SELECAO = 5000
+
+# Ferramentas do Giswater que não alteram a rede nem os filtros do mapa.
+# Qualquer outra ferramenta Gw*, inclusive desconhecida, passa para o banco.
+GW_CONSULTA = {
+    'GwInfoButton', 'GwSearchButton', 'GwProfileButton', 'GwPrintButton',
+    'GwProjectCheckButton', 'GwFlowTraceButton', 'GwFlowExitButton',
+    'GwLayerStyleChangeButton',
+}
+
+ESTILO = (QgsMapLayer.Symbology | QgsMapLayer.Labeling | QgsMapLayer.Rendering
+          | QgsMapLayer.Diagrams)
+
+
+def log(msg, nivel=Qgis.Info):
+    QgsMessageLog.logMessage(msg, TITULO, nivel)
+
+
+def eh_postgis(layer):
+    return (isinstance(layer, QgsVectorLayer) and layer.isValid()
+            and layer.providerType() == 'postgres' and layer.isSpatial())
+
+
+def campos_do_estilo(layer):
+    """Campos que simbologia e rótulos usam, ou None se forem todos."""
+    if layer.diagramRenderer() is not None or layer.renderer() is None:
+        return None
+    nomes = set(layer.renderer().usedAttributes(QgsRenderContext()))
+    if layer.labelsEnabled() and layer.labeling():
+        for pid in layer.labeling().subProviders():
+            cfg = layer.labeling().settings(pid)
+            nomes |= set(cfg.referencedFields(QgsRenderContext()))
+    if QgsFeatureRequest.ALL_ATTRIBUTES in nomes:
+        return None
+    # usedAttributes pode devolver nomes entre aspas ou expressões
+    nomes = {n.strip('"') for n in nomes}
+    existentes = set(layer.fields().names())
+    return {n for n in nomes if n in existentes}
+
+
+def campo_chave(layer):
+    pks = layer.primaryKeyAttributes()
+    return layer.fields().at(pks[0]).name() if len(pks) == 1 else None
+
+
+def contar_no_banco(task, fonte):
+    """
+    Roda em segundo plano: contagem exata, sem estimativa.
+
+    Devolve {'total': n}, nunca o número puro: QgsTask.fromFunction só
+    repassa o retorno a on_finished quando ele é verdadeiro, e uma camada
+    vazia (total 0) chegaria como "sem resultado".
+    """
+    uri = QgsDataSourceUri(fonte)
+    uri.setUseEstimatedMetadata(False)
+    camada = QgsVectorLayer(uri.uri(False), 'contagem', 'postgres')
+    total = camada.dataProvider().featureCount() if camada.isValid() else -1
+    return {'total': total}
+
+
+class Copia:
+    def __init__(self, layer, caminho, campos, chave, hora):
+        self.layer = layer
+        self.caminho = caminho
+        self.campos = campos    # None = todos
+        self.chave = chave
+        self.hora = hora
+
+
+class CacheLocalPlugin(QObject):
+
+    def __init__(self, iface):
+        super().__init__()
+        self.iface = iface
+        self.canvas = iface.mapCanvas()
+        self.modo = LOCAL
+        self.ativo = False
+        self.copias = {}        # id da camada original -> Copia
+        self.fila = []
+        self.baixando = {}      # id -> (caminho do arquivo, tarefa)
+        self.falhas = {}        # id -> motivo
+        self.geracao = 0
+        self.desatualizado = False
+        self.aplicando = False
+        self.pasta = None
+        self.trava = None
+        self.conexoes = {}      # id -> [(sinal, slot)]
+        self.gw_ligados = []
+        self._tarefas = []      # referências Python das tarefas em andamento
+
+    # ------------------------------------------------------------------ GUI
+
+    def initGui(self):
+        icone = QIcon(os.path.join(os.path.dirname(__file__), 'icon.svg'))
+        self.barra = self.iface.addToolBar('Cache Local do Mapa')
+        self.barra.setObjectName('CacheLocalMapa')
+
+        self.rotulo = QLabel()
+        self.rotulo.setObjectName('CacheLocalEstado')
+        self.barra.addWidget(self.rotulo)
+
+        janela = self.iface.mainWindow()
+        self.ac_atualizar = QAction(icone, 'Atualizar mapa', janela)
+        self.ac_atualizar.setToolTip('Baixar de novo as camadas do banco')
+        self.ac_atualizar.triggered.connect(self.atualizar)
+
+        self.ac_modo = QAction('Editar no banco', janela)
+        self.ac_modo.triggered.connect(self.alternar)
+
+        self.ac_config = QAction('Camadas…', janela)
+        self.ac_config.setToolTip('Escolher quais camadas usam a cópia local')
+        self.ac_config.triggered.connect(self.configurar)
+
+        for ac in (self.ac_atualizar, self.ac_modo, self.ac_config):
+            self.barra.addAction(ac)
+            self.iface.addPluginToMenu('Cache Local do Mapa', ac)
+
+        # Agrupa várias mudanças de estilo em uma sincronização só
+        self.estilos_pendentes = set()
+        self.timer_estilo = QTimer(self)
+        self.timer_estilo.setSingleShot(True)
+        self.timer_estilo.setInterval(200)
+        self.timer_estilo.timeout.connect(self._sincronizar_estilos)
+
+        # O Giswater recria a barra dele ao recarregar; por isso reexamina
+        self.timer_gw = QTimer(self)
+        self.timer_gw.setInterval(3000)
+        self.timer_gw.timeout.connect(self._ligar_giswater)
+
+        projeto = QgsProject.instance()
+        self.iface.projectRead.connect(self._projeto_aberto)
+        projeto.layersAdded.connect(self._camadas_adicionadas)
+        projeto.layersWillBeRemoved.connect(self._camadas_removidas)
+        projeto.aboutToBeCleared.connect(self.desativar)
+        self.canvas.layersChanged.connect(self._aplicar)
+        self.canvas.mapToolSet.connect(self._ferramenta_trocada)
+
+        self._limpar_sessoes_antigas()
+        self._mostrar_estado()
+        if projeto.mapLayers():
+            QTimer.singleShot(0, self._projeto_aberto)
+
+    def unload(self):
+        projeto = QgsProject.instance()
+        for sinal, slot in (
+                (self.iface.projectRead, self._projeto_aberto),
+                (projeto.layersAdded, self._camadas_adicionadas),
+                (projeto.layersWillBeRemoved, self._camadas_removidas),
+                (projeto.aboutToBeCleared, self.desativar),
+                (self.canvas.layersChanged, self._aplicar),
+                (self.canvas.mapToolSet, self._ferramenta_trocada)):
+            self._desligar(sinal, slot)
+        self.desativar()
+        for ac in (self.ac_atualizar, self.ac_modo, self.ac_config):
+            self.iface.removePluginMenu('Cache Local do Mapa', ac)
+        self.barra.deleteLater()
+
+    @staticmethod
+    def _desligar(sinal, slot):
+        try:
+            sinal.disconnect(slot)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _avisar(self, texto, nivel=Qgis.Info, segundos=6):
+        self.iface.messageBar().pushMessage(TITULO, texto, nivel, segundos)
+        log(texto, nivel)
+
+    def _mostrar_estado(self):
+        cor = '#5f6b73'
+        if not self.ativo:
+            texto = 'CACHE DESLIGADO'
+        elif self.modo == BANCO:
+            texto, cor = 'EDIÇÃO NO BANCO', '#b3261e'
+        else:
+            faltam = len(self.fila) + len(self.baixando)
+            if self.copias:
+                hora = min(c.hora for c in self.copias.values())
+                texto = 'VISUALIZAÇÃO LOCAL ' + time.strftime(
+                    '%H:%M', time.localtime(hora))
+                cor = '#1b6e3c'
+                if self.desatualizado:
+                    texto += ' · pode ter mudado'
+                    cor = '#8a5a00'
+            else:
+                texto = 'LENDO DO BANCO'
+            if faltam:
+                texto += ' · baixando %d' % faltam
+            if self.falhas:
+                texto += ' · %d não atualizada(s)' % len(self.falhas)
+                cor = '#8a5a00'
+        self.rotulo.setText(texto)
+        self.rotulo.setStyleSheet(
+            'QLabel{background:%s;color:white;font-weight:bold;'
+            'padding:3px 8px;border-radius:3px;margin:2px}' % cor)
+        self.rotulo.setToolTip('\n'.join(self.falhas.values()))
+        self.ac_modo.setText('Voltar à cópia local' if self.modo == BANCO
+                             else 'Editar no banco')
+        self.ac_modo.setEnabled(self.ativo)
+
+    # -------------------------------------------------------- ciclo de vida
+
+    def _projeto_aberto(self, *_):
+        # Deixa o Giswater terminar a própria carga primeiro
+        QTimer.singleShot(500, self._ativar_se_automatico)
+
+    def _ativar_se_automatico(self):
+        if QgsSettings().value('cache_local_mapa/automatico', True, type=bool):
+            self.ativar()
+
+    def ativar(self):
+        if self.ativo:
+            return
+        if not any(eh_postgis(l)
+                   for l in QgsProject.instance().mapLayers().values()):
+            return
+        self._abrir_pasta()
+        self.ativo = True
+        self.modo = LOCAL
+        self._camadas_adicionadas(QgsProject.instance().mapLayers().values())
+        self._ligar_giswater()
+        self.timer_gw.start()
+        # Pode já haver edição em curso quando o plugin é ligado
+        if self._em_edicao():
+            self.entrar_banco('já existe camada em edição')
+        self._aplicar()
+        self._mostrar_estado()
+
+    def desativar(self, *_):
+        self.ativo = False
+        self.timer_gw.stop()
+        self.timer_estilo.stop()
+        self.estilos_pendentes.clear()
+        self._cancelar_downloads()
+        for lid in list(self.conexoes):
+            self._soltar_camada(lid)
+        self._devolver_tela()
+        self._descartar_copias()
+        self.falhas.clear()
+        self.modo = LOCAL
+        self.desatualizado = False
+        self._desligar_giswater()
+        self._fechar_pasta()
+        self._mostrar_estado()
+
+    # ---------------------------------------------------------- arquivos
+
+    @staticmethod
+    def _raiz():
+        return os.path.join(QgsApplication.qgisSettingsDirPath(),
+                            'cache_local_mapa')
+
+    def _abrir_pasta(self):
+        self.pasta = os.path.join(self._raiz(), uuid.uuid4().hex)
+        os.makedirs(self.pasta)
+        self.trava = QLockFile(os.path.join(self.pasta, 'em_uso.lock'))
+        self.trava.setStaleLockTime(0)
+        self.trava.tryLock(0)
+
+    def _fechar_pasta(self):
+        if self.trava:
+            self.trava.unlock()
+            self.trava = None
+        if self.pasta:
+            self._apagar_pasta(self.pasta)
+            self.pasta = None
+
+    @staticmethod
+    def _apagar_arquivo(caminho):
+        try:
+            os.chmod(caminho, stat.S_IREAD | stat.S_IWRITE)
+            os.remove(caminho)
+        except OSError:
+            pass  # no Windows pode seguir aberto; sai na próxima abertura
+
+    def _apagar_pasta(self, pasta):
+        for nome in os.listdir(pasta):
+            self._apagar_arquivo(os.path.join(pasta, nome))
+        shutil.rmtree(pasta, ignore_errors=True)
+
+    def _limpar_sessoes_antigas(self):
+        """Remove sobras de sessões encerradas; preserva outro QGIS aberto."""
+        raiz = self._raiz()
+        if not os.path.isdir(raiz):
+            return
+        for nome in os.listdir(raiz):
+            pasta = os.path.join(raiz, nome)
+            if not os.path.isdir(pasta):
+                continue
+            trava = QLockFile(os.path.join(pasta, 'em_uso.lock'))
+            trava.setStaleLockTime(0)
+            if trava.tryLock(0):
+                trava.unlock()
+                self._apagar_pasta(pasta)
+
+    # ----------------------------------------------------- troca da tela
+
+    def _excluidas(self):
+        return set(QgsProject.instance().readListEntry(
+            'cache_local_mapa', 'excluidas')[0])
+
+    def _aplicar(self, *_):
+        """Troca, só na tela, cada camada PostGIS pela cópia correspondente."""
+        if self.aplicando or not self.ativo or self.modo != LOCAL:
+            return
+        excluidas = self._excluidas()
+        atuais = self.canvas.layers()
+        novas = []
+        for layer in atuais:
+            copia = self.copias.get(layer.id())
+            if copia:
+                novas.append(copia.layer)
+                continue
+            novas.append(layer)
+            lid = layer.id()
+            if (eh_postgis(layer) and lid not in excluidas
+                    and lid not in self.falhas and lid not in self.baixando
+                    and lid not in self.fila):
+                self.fila.append(lid)
+        if [l.id() for l in novas] != [l.id() for l in atuais]:
+            self.aplicando = True
+            try:
+                self.canvas.setLayers(novas)
+            finally:
+                self.aplicando = False
+        self._andar_fila()
+
+    def _devolver_tela(self):
+        """Volta a desenhar as camadas originais, conforme a árvore."""
+        self.aplicando = True
+        try:
+            self.iface.layerTreeCanvasBridge().setCanvasLayers()
+        finally:
+            self.aplicando = False
+
+    def _redesenhar(self):
+        self._devolver_tela()
+        self._aplicar()
+
+    # --------------------------------------------------------- download
+
+    def _andar_fila(self):
+        while self.fila and len(self.baixando) < MAX_SIMULTANEOS:
+            lid = self.fila.pop(0)
+            layer = QgsProject.instance().mapLayer(lid)
+            if eh_postgis(layer):
+                self._baixar(layer)
+        self._mostrar_estado()
+
+    def _baixar(self, layer):
+        lid = layer.id()
+        chave = campo_chave(layer)
+        campos = campos_do_estilo(layer)
+        if campos is not None and chave:
+            campos.add(chave)
+
+        op = QgsVectorFileWriter.SaveVectorOptions()
+        op.driverName = 'GPKG'
+        op.layerName = 'dados'
+        op.fileEncoding = 'UTF-8'
+        # Nomes próprios para não colidir com colunas "fid"/"geom" da origem
+        op.layerOptions = ['FID=_cache_fid', 'GEOMETRY_NAME=_cache_geom',
+                           'SPATIAL_INDEX=YES']
+        if campos:
+            op.attributes = [layer.fields().indexOf(c) for c in campos]
+        elif campos is not None:
+            op.skipAttributeCreation = True
+
+        caminho = os.path.join(self.pasta, uuid.uuid4().hex + '.gpkg')
+        tarefa = QgsVectorFileWriterTask(layer, caminho, op)
+        ger = self.geracao
+        dados = (lid, ger, caminho, campos, chave, time.time())
+        tarefa.writeComplete.connect(
+            lambda *_: self._conferir(tarefa, dados))
+        tarefa.errorOccurred.connect(
+            lambda _cod, msg: self._falhou(tarefa, dados, msg))
+        self.baixando[lid] = (caminho, tarefa)
+        self._tarefas.append(tarefa)
+        QgsApplication.taskManager().addTask(tarefa)
+
+    def _vigente(self, dados):
+        """
+        O download ainda é o que vale para a camada. A geração não basta:
+        _rebaixar cancela uma tarefa e inicia outra da mesma camada na mesma
+        geração, e o cancelamento da antiga também chega aqui. O caminho do
+        arquivo é único por download e distingue as duas.
+        """
+        lid, ger, caminho = dados[0], dados[1], dados[2]
+        em_curso = self.baixando.get(lid)
+        return (self.ativo and ger == self.geracao
+                and em_curso is not None and em_curso[0] == caminho)
+
+    def _esquecer(self, tarefa):
+        if tarefa in self._tarefas:
+            self._tarefas.remove(tarefa)
+
+    def _conferir(self, tarefa, dados):
+        """
+        Compara a contagem com a do banco. Se a conexão cair no meio, o
+        arquivo pode ficar incompleto sem erro, e uma rede faltando trecho
+        não pode ser apresentada como completa.
+        """
+        self._esquecer(tarefa)
+        if not self._vigente(dados):
+            self._apagar_arquivo(dados[2])
+            return
+        layer = QgsProject.instance().mapLayer(dados[0])
+        if layer is None:
+            self._falhou(None, dados, 'camada removida')
+            return
+        conta = QgsTask.fromFunction(
+            'Conferindo ' + layer.name(), contar_no_banco,
+            fonte=layer.source(),
+            on_finished=lambda erro, res=None:
+                self._instalar(conta, dados, erro,
+                               res.get('total') if res else None))
+        self._tarefas.append(conta)
+        QgsApplication.taskManager().addTask(conta)
+
+    def _instalar(self, tarefa, dados, erro, total):
+        self._esquecer(tarefa)
+        lid, _ger, caminho, campos, chave, hora = dados
+        if not self._vigente(dados):
+            self._apagar_arquivo(caminho)
+            return
+        original = QgsProject.instance().mapLayer(lid)
+        if original is None:
+            self._falhou(None, dados, 'camada removida')
+            return
+        if erro is not None or total is None or total < 0:
+            self._falhou(None, dados, 'não foi possível conferir a contagem')
+            return
+
+        # Trava no sistema de arquivos, além da trava no QGIS
+        os.chmod(caminho, stat.S_IREAD)
+        local = QgsVectorLayer(caminho + '|layername=dados',
+                               original.name(), 'ogr')
+        if not local.isValid():
+            self._falhou(None, dados, 'arquivo local inválido')
+            return
+        baixadas = local.featureCount()
+        # Pequena folga: alguém pode ter editado entre o download e a contagem
+        if baixadas < total - max(5, int(total * 0.002)):
+            del local
+            self._falhou(None, dados, 'download incompleto (%d de %d)'
+                         % (baixadas, total))
+            return
+
+        local.setReadOnly(True)
+        local.setCrs(original.crs())
+        self._copiar_estilo(original, local)
+        local.repaintRequested.connect(self._marcar_desatualizado)
+
+        antiga = self.copias.get(lid)
+        self.copias[lid] = Copia(local, caminho, campos, chave, hora)
+        self.baixando.pop(lid, None)
+        self.falhas.pop(lid, None)
+        self._copiar_selecao(lid)
+        self._redesenhar()
+        if antiga:
+            self._descartar(antiga)
+        log('%s: %d feições em %.1f s'
+            % (original.name(), baixadas, time.time() - hora))
+        self._andar_fila()
+
+    def _falhou(self, tarefa, dados, motivo):
+        self._esquecer(tarefa)
+        lid, caminho = dados[0], dados[2]
+        vigente = self._vigente(dados)
+        self._apagar_arquivo(caminho)
+        if not vigente:
+            return
+        self.baixando.pop(lid, None)
+        layer = QgsProject.instance().mapLayer(lid)
+        nome = layer.name() if layer else lid
+        self.falhas[lid] = '%s: %s' % (nome, motivo)
+        tem_antiga = lid in self.copias
+        self._avisar('%s: %s. %s' % (
+            nome, motivo, 'Mantida a cópia anterior.' if tem_antiga
+            else 'Segue lendo do banco.'), Qgis.Warning)
+        self._andar_fila()
+
+    def _cancelar_downloads(self):
+        self.geracao += 1
+        self.fila = []
+        tarefas = [t for _c, t in self.baixando.values()]
+        self.baixando = {}
+        for t in tarefas:
+            try:
+                t.cancel()
+            except RuntimeError:
+                pass
+
+    def _descartar(self, copia):
+        caminho = copia.caminho
+        copia.layer.deleteLater()
+        copia.layer = None
+        # Só depois que o QGIS soltar o arquivo
+        QTimer.singleShot(1500, partial(self._apagar_arquivo, caminho))
+
+    def _descartar_copias(self):
+        copias, self.copias = list(self.copias.values()), {}
+        for c in copias:
+            self._descartar(c)
+
+    # ------------------------------------------------- estilo e seleção
+
+    def _copiar_estilo(self, origem, destino):
+        ctx = QgsReadWriteContext()
+        ctx.setPathResolver(QgsProject.instance().pathResolver())
+        doc = QDomDocument()
+        origem.exportNamedStyle(doc, ctx, ESTILO)
+        destino.importNamedStyle(doc, ESTILO)
+        for prop in ('variableNames', 'variableValues'):
+            valor = origem.customProperty(prop)
+            if valor is not None:
+                destino.setCustomProperty(prop, valor)
+
+    def _estilo_mudou(self, lid):
+        if lid in self.copias:
+            self.estilos_pendentes.add(lid)
+            self.timer_estilo.start()
+
+    def _sincronizar_estilos(self):
+        pendentes, self.estilos_pendentes = self.estilos_pendentes, set()
+        antes = self.desatualizado
+        for lid in pendentes:
+            original = QgsProject.instance().mapLayer(lid)
+            copia = self.copias.get(lid)
+            if not original or not copia:
+                continue
+            precisa = campos_do_estilo(original)
+            if copia.campos is not None and (
+                    precisa is None or not precisa <= copia.campos):
+                # O estilo novo usa coluna que não foi baixada
+                self._rebaixar(lid)
+                continue
+            self._copiar_estilo(original, copia.layer)
+            copia.layer.triggerRepaint()
+        self.desatualizado = antes
+        self._mostrar_estado()
+
+    def _rebaixar(self, lid):
+        """Descarta a cópia de uma camada e baixa de novo."""
+        copia = self.copias.pop(lid, None)
+        self.falhas.pop(lid, None)
+        # Um download em curso foi iniciado com o filtro/estilo antigo
+        em_curso = self.baixando.pop(lid, None)
+        if em_curso:
+            em_curso[1].cancel()
+        self._redesenhar()
+        if copia:
+            self._descartar(copia)
+
+    def _copiar_selecao(self, lid):
+        original = QgsProject.instance().mapLayer(lid)
+        copia = self.copias.get(lid)
+        if not original or not copia or not copia.chave:
+            return
+        n = original.selectedFeatureCount()
+        if n == 0:
+            copia.layer.removeSelection()
+            return
+        if n > MAX_SELECAO:
+            self._avisar('Seleção grande demais para destacar na cópia local.')
+            return
+        req = QgsFeatureRequest(original.selectedFeatureIds())
+        req.setFlags(QgsFeatureRequest.NoGeometry)
+        req.setSubsetOfAttributes([copia.chave], original.fields())
+        valores = {str(f[copia.chave]) for f in original.getFeatures(req)}
+        todos = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        todos.setSubsetOfAttributes([copia.chave], copia.layer.fields())
+        copia.layer.selectByIds(
+            [f.id() for f in copia.layer.getFeatures(todos)
+             if str(f[copia.chave]) in valores])
+
+    def _marcar_desatualizado(self, *_):
+        if self.ativo and self.modo == LOCAL and not self.desatualizado:
+            self.desatualizado = True
+            self._mostrar_estado()
+
+    # ----------------------------------------------- sinais das camadas
+
+    def _camadas_adicionadas(self, camadas):
+        if not self.ativo:
+            return
+        for layer in camadas:
+            lid = layer.id()
+            if not eh_postgis(layer) or lid in self.conexoes:
+                continue
+            pares = [
+                (layer.editingStarted, partial(self._edicao_iniciada, lid)),
+                (layer.styleChanged, partial(self._estilo_mudou, lid)),
+                (layer.subsetStringChanged, partial(self._rebaixar, lid)),
+                (layer.selectionChanged,
+                 lambda *_, i=lid: self._copiar_selecao(i)),
+            ]
+            for sinal, slot in pares:
+                sinal.connect(slot)
+            self.conexoes[lid] = pares
+
+    def _soltar_camada(self, lid):
+        for sinal, slot in self.conexoes.pop(lid, []):
+            self._desligar(sinal, slot)
+
+    def _camadas_removidas(self, ids):
+        for lid in ids:
+            self._soltar_camada(lid)
+            self.falhas.pop(lid, None)
+            if lid in self.fila:
+                self.fila.remove(lid)
+            em_curso = self.baixando.pop(lid, None)
+            if em_curso:
+                em_curso[1].cancel()
+            copia = self.copias.pop(lid, None)
+            if copia:
+                self.aplicando = True
+                try:
+                    self.canvas.setLayers([l for l in self.canvas.layers()
+                                           if l is not copia.layer])
+                finally:
+                    self.aplicando = False
+                self._descartar(copia)
+
+    def _edicao_iniciada(self, lid):
+        layer = QgsProject.instance().mapLayer(lid)
+        self.entrar_banco('edição ligada em ' + (layer.name() if layer else lid))
+
+    # --------------------------------------------------------- Giswater
+
+    def _ligar_giswater(self):
+        """Liga os botões do Giswater (identificados pela propriedade gw_name)."""
+        vivos = []
+        for ac, marca in self.gw_ligados:
+            try:
+                if ac.property('cache_local') == marca:
+                    vivos.append((ac, marca))
+            except RuntimeError:
+                pass  # o Giswater destruiu este botão
+        self.gw_ligados = vivos
+        for barra in self.iface.mainWindow().findChildren(QToolBar):
+            if not barra.property('gw_name'):
+                continue
+            for ac in barra.actions():
+                nome = ac.objectName()
+                if (not nome.startswith('Gw') or nome in GW_CONSULTA
+                        or ac.property('cache_local')):
+                    continue
+                marca = id(self)
+                ac.setProperty('cache_local', marca)
+                ac.triggered.connect(self._botao_gw)
+                # "pressed" chega antes do clique, portanto antes do Giswater
+                botao = barra.widgetForAction(ac)
+                if botao is not None and hasattr(botao, 'pressed'):
+                    botao.pressed.connect(self._botao_gw)
+                self.gw_ligados.append((ac, marca))
+
+    def _desligar_giswater(self):
+        for ac, _marca in self.gw_ligados:
+            try:
+                ac.setProperty('cache_local', None)
+                self._desligar(ac.triggered, self._botao_gw)
+                for w in ac.associatedWidgets():
+                    if isinstance(w, QToolBar):
+                        botao = w.widgetForAction(ac)
+                        if botao is not None:
+                            self._desligar(botao.pressed, self._botao_gw)
+            except RuntimeError:
+                pass
+        self.gw_ligados = []
+
+    def _botao_gw(self, *_):
+        self.entrar_banco('ferramenta do Giswater aberta')
+
+    def _ferramenta_trocada(self, nova, *_):
+        """Cobre ferramentas de mapa abertas por atalho ou por outro diálogo."""
+        if nova is None:
+            return
+        tipo = type(nova)
+        if (tipo.__module__.split('.')[0] == 'giswater'
+                and tipo.__name__ not in GW_CONSULTA):
+            self.entrar_banco('ferramenta do Giswater ativada')
+
+    @staticmethod
+    def _janelas_giswater():
+        return [w for w in QApplication.topLevelWidgets() if w.isVisible()
+                and type(w).__module__.split('.')[0] == 'giswater']
+
+    # ------------------------------------------------------------- modos
+
+    @staticmethod
+    def _em_edicao():
+        return [l for l in QgsProject.instance().mapLayers().values()
+                if isinstance(l, QgsVectorLayer) and l.isEditable()
+                and l.providerType() == 'postgres']
+
+    def entrar_banco(self, motivo=''):
+        if not self.ativo or self.modo == BANCO:
+            return
+        self.modo = BANCO
+        self._cancelar_downloads()
+        self._devolver_tela()
+        # O que foi baixado antes da edição não volta a ser usado
+        self._descartar_copias()
+        self._mostrar_estado()
+        self._avisar('Mapa ligado direto no banco%s.'
+                     % (' (%s)' % motivo if motivo else ''))
+
+    def voltar_local(self):
+        if not self.ativo or self.modo == LOCAL:
+            return True
+        editando = self._em_edicao()
+        if editando:
+            self._avisar('Salve ou descarte a edição antes de voltar: '
+                         + ', '.join(l.name() for l in editando),
+                         Qgis.Warning, 10)
+            return False
+        if self._janelas_giswater():
+            resp = QMessageBox.question(
+                self.iface.mainWindow(), TITULO,
+                'Ainda há janela do Giswater aberta. Voltar mesmo assim?')
+            if resp != QMessageBox.StandardButton.Yes:
+                return False
+        if type(self.canvas.mapTool()).__module__.startswith('giswater'):
+            self.iface.actionPan().trigger()
+        self.modo = LOCAL
+        self.falhas.clear()
+        self.desatualizado = False
+        self._aplicar()
+        self._mostrar_estado()
+        return True
+
+    def alternar(self, *_):
+        if self.modo == BANCO:
+            self.voltar_local()
+        else:
+            self.entrar_banco('escolha manual')
+
+    def atualizar(self, *_):
+        if not self.ativo:
+            self.ativar()
+            if not self.ativo:
+                self._avisar('O projeto não tem camadas PostGIS.', Qgis.Warning)
+            return
+        if self.modo == BANCO:
+            self.canvas.refreshAllLayers()  # já está lendo do banco
+            return
+        self._cancelar_downloads()
+        self.falhas.clear()
+        self.desatualizado = False
+        # A cópia atual fica na tela até a nova chegar
+        excluidas = self._excluidas()
+        self.fila = [i for i in self.copias if i not in excluidas]
+        self._redesenhar()
+
+    # ------------------------------------------------------ configuração
+
+    def configurar(self, *_):
+        dlg = QDialog(self.iface.mainWindow())
+        dlg.setWindowTitle('Cache Local do Mapa')
+        caixa = QVBoxLayout(dlg)
+        auto = QCheckBox('Ligar sozinho ao abrir projetos PostGIS')
+        auto.setChecked(QgsSettings().value(
+            'cache_local_mapa/automatico', True, type=bool))
+        caixa.addWidget(auto)
+        caixa.addWidget(QLabel('Camadas que podem usar a cópia local '
+                               '(só são baixadas quando visíveis):'))
+        lista = QListWidget()
+        excluidas = self._excluidas()
+        camadas = [l for l in QgsProject.instance().mapLayers().values()
+                   if eh_postgis(l)]
+        for l in sorted(camadas, key=lambda x: x.name().lower()):
+            item = QListWidgetItem(l.name())
+            item.setData(Qt.ItemDataRole.UserRole, l.id())
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if l.id() in excluidas
+                               else Qt.CheckState.Checked)
+            lista.addItem(item)
+        caixa.addWidget(lista)
+        bts = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                               | QDialogButtonBox.StandardButton.Cancel)
+        bts.accepted.connect(dlg.accept)
+        bts.rejected.connect(dlg.reject)
+        caixa.addWidget(bts)
+        dlg.resize(420, 460)
+        if not dlg.exec():
+            return
+        QgsSettings().setValue('cache_local_mapa/automatico', auto.isChecked())
+        self.definir_excluidas(
+            [lista.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lista.count())
+             if lista.item(i).checkState() == Qt.CheckState.Unchecked])
+
+    def definir_excluidas(self, ids):
+        QgsProject.instance().writeEntry('cache_local_mapa', 'excluidas', ids)
+        for lid in ids:
+            copia = self.copias.pop(lid, None)
+            if copia:
+                self._devolver_tela()
+                self._descartar(copia)
+        if self.ativo and self.modo == LOCAL:
+            self._redesenhar()
