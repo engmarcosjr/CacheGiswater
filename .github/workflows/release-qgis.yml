@@ -30,7 +30,7 @@ jobs:
           g = cfg['general']
           ver = g['version'].strip()
           tag = f'v{ver}'
-          zip_name = f'cache_local_mapa-{ver}.zip'
+          zip_name = f'cachegiswater{ver}.zip'
 
           os.makedirs('dist', exist_ok=True)
           zip_path = os.path.join('dist', zip_name)
