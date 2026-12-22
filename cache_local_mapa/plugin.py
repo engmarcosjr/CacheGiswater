@@ -7,6 +7,8 @@ projeto continuam sempre ligadas ao PostGIS. A cópia não é adicionada ao
 projeto, portanto não aparece na árvore, não pode ser ativada nem editada, e
 não existe neste código nenhuma rotina que grave da cópia para o banco.
 """
+import hashlib
+import json
 import os
 import shutil
 import stat
@@ -14,15 +16,16 @@ import time
 import uuid
 from functools import partial
 
-from qgis.PyQt.QtCore import QLockFile, QObject, Qt, QTimer
+from qgis.PyQt.QtCore import QDateTime, QLockFile, QObject, Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (
     QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel,
-    QListWidget, QListWidgetItem, QMessageBox, QToolBar, QVBoxLayout)
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QToolBar,
+    QVBoxLayout)
 from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import (
     Qgis, QgsApplication, QgsDataSourceUri, QgsFeature, QgsFeatureRequest,
-    QgsMapLayer, QgsMessageLog, QgsProject, QgsReadWriteContext,
+    QgsGeometry, QgsMapLayer, QgsMessageLog, QgsProject, QgsReadWriteContext,
     QgsRenderContext, QgsSettings, QgsTask, QgsVectorFileWriter,
     QgsVectorFileWriterTask, QgsVectorLayer)
 
@@ -82,7 +85,26 @@ def campo_chave(layer):
     return layer.fields().at(pks[0]).name() if len(pks) == 1 else None
 
 
-def contar_no_banco(task, fonte):
+def coluna_update(layer):
+    """Coluna de data de última alteração usada no sync incremental."""
+    for nome in ('lastupdate', 'tstamp'):
+        if layer.fields().indexOf(nome) >= 0:
+            return nome
+    return None
+
+
+def _fmt_data(val):
+    if val is None:
+        return None
+    if isinstance(val, QDateTime):
+        return val.toString(Qt.DateFormat.ISODate) if val.isValid() else None
+    if hasattr(val, 'isoformat'):
+        return val.isoformat()
+    s = str(val).strip()
+    return s or None
+
+
+def contar_no_banco(task, fonte, col_upd=None):
     """
     Roda em segundo plano: contagem exata, sem estimativa.
 
@@ -93,17 +115,84 @@ def contar_no_banco(task, fonte):
     uri = QgsDataSourceUri(fonte)
     uri.setUseEstimatedMetadata(False)
     camada = QgsVectorLayer(uri.uri(False), 'contagem', 'postgres')
-    total = camada.dataProvider().featureCount() if camada.isValid() else -1
-    return {'total': total}
+    if not camada.isValid():
+        return {'total': -1}
+    total = camada.dataProvider().featureCount()
+    max_upd = None
+    if col_upd:
+        idx = camada.fields().indexOf(col_upd)
+        if idx >= 0:
+            max_upd = _fmt_data(camada.maximumValue(idx))
+    return {'total': total, 'max_upd': max_upd}
+
+
+def buscar_delta_no_banco(task, fonte, chave, col_upd, ultimo_upd,
+                          chaves_locais, campos_baixar):
+    """
+    Roda em segundo plano: compara IDs e busca feições alteradas desde ultimo_upd.
+    Devolve apenas tipos puros Python (bytes/dict/set/str) para cruzar threads.
+    """
+    uri = QgsDataSourceUri(fonte)
+    uri.setUseEstimatedMetadata(False)
+    camada = QgsVectorLayer(uri.uri(False), 'delta', 'postgres')
+    if not camada.isValid():
+        return {'erro': 'não foi possível conectar ao banco'}
+
+    idx_pk = camada.fields().indexOf(chave)
+    idx_upd = camada.fields().indexOf(col_upd)
+    if idx_pk < 0 or idx_upd < 0:
+        return {'completo': True}
+
+    req_ids = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+    req_ids.setSubsetOfAttributes([idx_pk])
+    ids_banco = {str(f[chave]) for f in camada.getFeatures(req_ids)}
+    removidos = chaves_locais - ids_banco
+
+    max_upd = _fmt_data(camada.maximumValue(idx_upd)) or ultimo_upd
+    filtro = "\"%s\" >= '%s'" % (col_upd, ultimo_upd.replace("'", "''"))
+    req_upd = QgsFeatureRequest().setFilterExpression(filtro)
+    if campos_baixar is not None:
+        idxs = [camada.fields().indexOf(c) for c in campos_baixar
+                if camada.fields().indexOf(c) >= 0]
+        if idx_pk not in idxs:
+            idxs.append(idx_pk)
+        req_upd.setSubsetOfAttributes(idxs)
+
+    alterados = []
+    limite = max(5000, int(len(ids_banco) * 0.3))
+    for f in camada.getFeatures(req_upd):
+        if task.isCanceled():
+            return {'cancelado': True}
+        pk = str(f[chave])
+        geom = f.geometry()
+        wkb = bytes(geom.asWkb()) if geom and not geom.isNull() else None
+        if campos_baixar is None:
+            attrs = {n: f[n] for n in camada.fields().names()}
+        else:
+            attrs = {n: f[n] for n in campos_baixar
+                     if camada.fields().indexOf(n) >= 0}
+        alterados.append((pk, wkb, attrs))
+        if len(alterados) > limite:
+            return {'completo': True}
+
+    return {
+        'sem_mudanca': (not alterados and not removidos),
+        'removidos': removidos,
+        'alterados': alterados,
+        'max_upd': max_upd,
+    }
 
 
 class Copia:
-    def __init__(self, layer, caminho, campos, chave, hora):
+    def __init__(self, layer, caminho, campos, chave, hora,
+                 ultimo_update=None, coluna_update=None):
         self.layer = layer
         self.caminho = caminho
         self.campos = campos    # None = todos
         self.chave = chave
         self.hora = hora
+        self.ultimo_update = ultimo_update
+        self.coluna_update = coluna_update
 
 
 class CacheLocalPlugin(QObject):
@@ -122,10 +211,12 @@ class CacheLocalPlugin(QObject):
         self.desatualizado = False
         self.aplicando = False
         self.pasta = None
+        self.pasta_persistente = False
         self.trava = None
         self.conexoes = {}      # id -> [(sinal, slot)]
         self.sujas = set()      # id de camadas alteradas no banco desde o último cache
         self.mesclar = set()    # id de camadas para mesclar com a cópia existente
+        self.sync_pendentes = set()  # id de camadas com cópia salva para sincronizar
         self.auto_banco = False # True se entrou no banco por gatilho automático
         self.gw_usado = False   # True se ferramenta Giswater foi usada no modo banco
         self.seletor_usado = False  # True se seletor do Giswater foi usado
@@ -272,6 +363,8 @@ class CacheLocalPlugin(QObject):
         self.ativo = True
         self.modo = LOCAL
         self.sujas.clear()
+        self.sync_pendentes.clear()
+        self._carregar_manifesto()
         self._camadas_adicionadas(QgsProject.instance().mapLayers().values())
         self._ligar_giswater()
         self.timer_gw.start()
@@ -291,9 +384,11 @@ class CacheLocalPlugin(QObject):
         for lid in list(self.conexoes):
             self._soltar_camada(lid)
         self._devolver_tela()
-        self._descartar_copias()
+        self._salvar_manifesto()
+        self._descartar_copias(apagar=not self.pasta_persistente)
         self.sujas.clear()
         self.mesclar.clear()
+        self.sync_pendentes.clear()
         self.auto_banco = False
         self.gw_usado = False
         self.seletor_usado = False
@@ -311,9 +406,29 @@ class CacheLocalPlugin(QObject):
         return os.path.join(QgsApplication.qgisSettingsDirPath(),
                             'cache_local_mapa')
 
+    @staticmethod
+    def _chave_projeto():
+        proj = QgsProject.instance()
+        partes = [proj.fileName() or '']
+        fontes = sorted(l.source() for l in proj.mapLayers().values()
+                        if eh_postgis(l))
+        partes.extend(fontes)
+        return hashlib.sha1('|'.join(partes).encode('utf-8')).hexdigest()[:16]
+
     def _abrir_pasta(self):
-        self.pasta = os.path.join(self._raiz(), uuid.uuid4().hex)
-        os.makedirs(self.pasta)
+        pasta_proj = os.path.join(self._raiz(), 'proj_' + self._chave_projeto())
+        os.makedirs(pasta_proj, exist_ok=True)
+        trava = QLockFile(os.path.join(pasta_proj, 'em_uso.lock'))
+        trava.setStaleLockTime(0)
+        if trava.tryLock(0):
+            self.pasta = pasta_proj
+            self.pasta_persistente = True
+            self.trava = trava
+            return
+        # Outro QGIS já está usando o cache deste projeto; usa sessão isolada
+        self.pasta = os.path.join(self._raiz(), 'sessao_' + uuid.uuid4().hex)
+        os.makedirs(self.pasta, exist_ok=True)
+        self.pasta_persistente = False
         self.trava = QLockFile(os.path.join(self.pasta, 'em_uso.lock'))
         self.trava.setStaleLockTime(0)
         self.trava.tryLock(0)
@@ -323,8 +438,89 @@ class CacheLocalPlugin(QObject):
             self.trava.unlock()
             self.trava = None
         if self.pasta:
-            self._apagar_pasta(self.pasta)
+            if not self.pasta_persistente:
+                self._apagar_pasta(self.pasta)
             self.pasta = None
+            self.pasta_persistente = False
+
+    def _caminho_manifesto(self):
+        return os.path.join(self.pasta, 'manifesto.json')
+
+    def _carregar_manifesto(self):
+        if not self.pasta_persistente:
+            return
+        arq = self._caminho_manifesto()
+        if not os.path.isfile(arq):
+            return
+        try:
+            with open(arq, 'r', encoding='utf-8') as f:
+                dados = json.load(f)
+        except (OSError, ValueError):
+            return
+
+        excluidas = self._excluidas()
+        for lid, item in dados.items():
+            if lid in excluidas:
+                continue
+            original = QgsProject.instance().mapLayer(lid)
+            if not eh_postgis(original):
+                continue
+            if item.get('subset', '') != (original.subsetString() or ''):
+                continue
+            campos = campos_do_estilo(original)
+            chave = campo_chave(original)
+            if campos is not None and chave:
+                campos.add(chave)
+            campos_salvos = item.get('campos')
+            campos_salvos_set = set(campos_salvos) if campos_salvos is not None else None
+            if campos != campos_salvos_set:
+                continue
+            caminho = os.path.join(self.pasta, item.get('arquivo', ''))
+            if not os.path.isfile(caminho):
+                continue
+            try:
+                os.chmod(caminho, stat.S_IREAD)
+            except OSError:
+                pass
+            local = QgsVectorLayer(caminho + '|layername=dados',
+                                   original.name(), 'ogr')
+            if not local.isValid():
+                continue
+            local.setReadOnly(True)
+            local.setCrs(original.crs())
+            self._copiar_estilo(original, local)
+            local.repaintRequested.connect(self._marcar_desatualizado)
+            self.copias[lid] = Copia(
+                local, caminho, campos, chave,
+                float(item.get('hora', time.time())),
+                item.get('ultimo_update'), item.get('coluna_update'))
+            self.sync_pendentes.add(lid)
+        if self.copias:
+            log('Cache restaurado do disco para %d camada(s).' % len(self.copias))
+
+    def _salvar_manifesto(self):
+        if not self.pasta_persistente or not self.pasta:
+            return
+        dados = {}
+        for lid, c in self.copias.items():
+            layer = QgsProject.instance().mapLayer(lid)
+            dados[lid] = {
+                'arquivo': os.path.basename(c.caminho),
+                'campos': sorted(c.campos) if c.campos is not None else None,
+                'chave': c.chave,
+                'hora': c.hora,
+                'ultimo_update': c.ultimo_update,
+                'coluna_update': c.coluna_update,
+                'subset': (layer.subsetString() or '') if layer else '',
+            }
+        arq = self._caminho_manifesto()
+        tmp = arq + '.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(dados, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, arq)
+        except OSError:
+            pass
 
     @staticmethod
     def _apagar_arquivo(caminho):
@@ -345,6 +541,8 @@ class CacheLocalPlugin(QObject):
         if not os.path.isdir(raiz):
             return
         for nome in os.listdir(raiz):
+            if nome.startswith('proj_'):
+                continue
             pasta = os.path.join(raiz, nome)
             if not os.path.isdir(pasta):
                 continue
@@ -361,12 +559,14 @@ class CacheLocalPlugin(QObject):
             'cache_local_mapa', 'excluidas')[0])
 
     def _enfileirar_todas(self):
-        """Enfileira todas as camadas PostGIS do projeto que ainda não têm cópia."""
+        """Enfileira camadas PostGIS sem cópia ou pendentes de sincronização."""
         excluidas = self._excluidas()
         for lid, layer in QgsProject.instance().mapLayers().items():
-            if (eh_postgis(layer) and lid not in excluidas
-                    and lid not in self.copias and lid not in self.falhas
-                    and lid not in self.baixando and lid not in self.fila):
+            if not eh_postgis(layer) or lid in excluidas or lid in self.falhas:
+                continue
+            if lid in self.baixando or lid in self.fila:
+                continue
+            if lid not in self.copias or lid in self.sync_pendentes:
                 self.fila.append(lid)
 
     def _aplicar(self, *_):
@@ -413,13 +613,21 @@ class CacheLocalPlugin(QObject):
         while self.fila and len(self.baixando) < MAX_SIMULTANEOS:
             lid = self.fila.pop(0)
             layer = QgsProject.instance().mapLayer(lid)
-            if eh_postgis(layer):
+            if not eh_postgis(layer):
+                continue
+            copia = self.copias.get(lid)
+            if (lid in self.sync_pendentes and copia
+                    and lid not in self.mesclar and copia.chave
+                    and copia.ultimo_update and copia.coluna_update):
+                self._sincronizar_delta(layer, copia)
+            else:
                 self._baixar(layer)
         self._mostrar_estado()
 
     def _baixar(self, layer):
         lid = layer.id()
         chave = campo_chave(layer)
+        col_upd = coluna_update(layer)
         campos = campos_do_estilo(layer)
         if campos is not None and chave:
             campos.add(chave)
@@ -439,7 +647,7 @@ class CacheLocalPlugin(QObject):
         caminho = os.path.join(self.pasta, uuid.uuid4().hex + '.gpkg')
         tarefa = QgsVectorFileWriterTask(layer, caminho, op)
         ger = self.geracao
-        dados = (lid, ger, caminho, campos, chave, time.time())
+        dados = (lid, ger, caminho, campos, chave, time.time(), col_upd)
         tarefa.writeComplete.connect(
             lambda *_: self._conferir(tarefa, dados))
         tarefa.errorOccurred.connect(
@@ -447,6 +655,139 @@ class CacheLocalPlugin(QObject):
         self.baixando[lid] = (caminho, tarefa)
         self._tarefas.append(tarefa)
         QgsApplication.taskManager().addTask(tarefa)
+
+    def _sincronizar_delta(self, layer, copia):
+        lid = layer.id()
+        ger = self.geracao
+        chave = copia.chave
+        req = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+        req.setSubsetOfAttributes([chave], copia.layer.fields())
+        chaves_locais = {str(f[chave]) for f in copia.layer.getFeatures(req)}
+        caminho_delta = os.path.join(self.pasta, uuid.uuid4().hex + '.gpkg')
+        dados = (lid, ger, caminho_delta, copia.campos, chave, time.time(),
+                 copia.coluna_update)
+
+        tarefa = QgsTask.fromFunction(
+            'Sincronizando ' + layer.name(),
+            buscar_delta_no_banco,
+            fonte=layer.source(),
+            chave=chave,
+            col_upd=copia.coluna_update,
+            ultimo_upd=copia.ultimo_update,
+            chaves_locais=chaves_locais,
+            campos_baixar=copia.campos,
+            on_finished=lambda erro, res=None:
+                self._aplicar_delta(tarefa, dados, erro, res))
+        self.baixando[lid] = (caminho_delta, tarefa)
+        self._tarefas.append(tarefa)
+        QgsApplication.taskManager().addTask(tarefa)
+
+    def _aplicar_delta(self, tarefa, dados, erro, res):
+        self._esquecer(tarefa)
+        lid, _ger, caminho_novo, campos, chave, hora, col_upd = dados
+        if not self._vigente(dados):
+            return
+        self.baixando.pop(lid, None)
+        self.sync_pendentes.discard(lid)
+        original = QgsProject.instance().mapLayer(lid)
+        antiga = self.copias.get(lid)
+        if original is None or antiga is None:
+            self._andar_fila()
+            return
+
+        if erro is not None or not res or res.get('cancelado'):
+            self.falhas[lid] = '%s: falha ao sincronizar alterações' % original.name()
+            self._andar_fila()
+            return
+        if 'erro' in res:
+            self.falhas[lid] = '%s: %s' % (original.name(), res['erro'])
+            self._avisar('%s: %s. Mantida a cópia local.' % (
+                original.name(), res['erro']), Qgis.Warning)
+            self._andar_fila()
+            return
+        if res.get('completo'):
+            self._baixar(original)
+            self._andar_fila()
+            return
+
+        if res.get('sem_mudanca'):
+            antiga.hora = hora
+            antiga.ultimo_update = res.get('max_upd') or antiga.ultimo_update
+            self.falhas.pop(lid, None)
+            self._salvar_manifesto()
+            log('%s: sem alterações no banco (%.1f s)'
+                % (original.name(), time.time() - hora))
+            self._andar_fila()
+            return
+
+        removidos = res.get('removidos', set())
+        alterados = res.get('alterados', [])
+        pks_alt = {pk for pk, _wkb, _attrs in alterados}
+        pks_remover = removidos | pks_alt
+
+        try:
+            shutil.copy2(antiga.caminho, caminho_novo)
+            os.chmod(caminho_novo, stat.S_IREAD | stat.S_IWRITE)
+        except OSError as e:
+            self._apagar_arquivo(caminho_novo)
+            self._falhou(None, dados, 'erro ao preparar cópia: %s' % e)
+            return
+
+        local = QgsVectorLayer(caminho_novo + '|layername=dados',
+                               original.name(), 'ogr')
+        if not local.isValid():
+            self._apagar_arquivo(caminho_novo)
+            self._baixar(original)
+            self._andar_fila()
+            return
+
+        prov = local.dataProvider()
+        if pks_remover:
+            req = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+            req.setSubsetOfAttributes([chave], local.fields())
+            fids = [f.id() for f in local.getFeatures(req)
+                    if str(f[chave]) in pks_remover]
+            if fids:
+                prov.deleteFeatures(fids)
+
+        if alterados:
+            campos_dest = local.fields()
+            mapa = [(i, campos_dest.at(i).name())
+                    for i in range(campos_dest.count())
+                    if campos_dest.at(i).name() != '_cache_fid']
+            novas = []
+            for _pk, wkb, attrs in alterados:
+                feat = QgsFeature(campos_dest)
+                if wkb is not None:
+                    geom = QgsGeometry()
+                    geom.fromWkb(wkb)
+                    feat.setGeometry(geom)
+                for idx_dest, nome in mapa:
+                    if nome in attrs:
+                        feat.setAttribute(idx_dest, attrs[nome])
+                novas.append(feat)
+            if novas:
+                prov.addFeatures(novas)
+
+        local.updateExtents()
+        os.chmod(caminho_novo, stat.S_IREAD)
+        local.setReadOnly(True)
+        local.setCrs(original.crs())
+        self._copiar_estilo(original, local)
+        local.repaintRequested.connect(self._marcar_desatualizado)
+
+        self.copias[lid] = Copia(
+            local, caminho_novo, campos, chave, hora,
+            res.get('max_upd') or antiga.ultimo_update, col_upd)
+        self.falhas.pop(lid, None)
+        self._copiar_selecao(lid)
+        self._redesenhar()
+        self._descartar(antiga)
+        self._salvar_manifesto()
+        log('%s: delta aplicado (-%d / +%d) em %.1f s'
+            % (original.name(), len(removidos), len(alterados),
+               time.time() - hora))
+        self._andar_fila()
 
     def _vigente(self, dados):
         """
@@ -481,15 +822,17 @@ class CacheLocalPlugin(QObject):
         conta = QgsTask.fromFunction(
             'Conferindo ' + layer.name(), contar_no_banco,
             fonte=layer.source(),
+            col_upd=dados[6],
             on_finished=lambda erro, res=None:
-                self._instalar(conta, dados, erro,
-                               res.get('total') if res else None))
+                self._instalar(conta, dados, erro, res))
         self._tarefas.append(conta)
         QgsApplication.taskManager().addTask(conta)
 
-    def _instalar(self, tarefa, dados, erro, total):
+    def _instalar(self, tarefa, dados, erro, res):
         self._esquecer(tarefa)
-        lid, _ger, caminho, campos, chave, hora = dados
+        lid, _ger, caminho, campos, chave, hora, col_upd = dados
+        total = res.get('total') if res else None
+        max_upd = res.get('max_upd') if res else None
         if not self._vigente(dados):
             self._apagar_arquivo(caminho)
             return
@@ -528,13 +871,16 @@ class CacheLocalPlugin(QObject):
         local.repaintRequested.connect(self._marcar_desatualizado)
 
         antiga = self.copias.get(lid)
-        self.copias[lid] = Copia(local, caminho, campos, chave, hora)
+        self.copias[lid] = Copia(local, caminho, campos, chave, hora,
+                                 max_upd, col_upd)
         self.baixando.pop(lid, None)
+        self.sync_pendentes.discard(lid)
         self.falhas.pop(lid, None)
         self._copiar_selecao(lid)
         self._redesenhar()
         if antiga:
             self._descartar(antiga)
+        self._salvar_manifesto()
         log('%s: %d feições em %.1f s'
             % (original.name(), local.featureCount(), time.time() - hora))
         self._andar_fila()
@@ -593,17 +939,19 @@ class CacheLocalPlugin(QObject):
             except RuntimeError:
                 pass
 
-    def _descartar(self, copia):
+    def _descartar(self, copia, apagar=True):
         caminho = copia.caminho
+        self._desligar(copia.layer.repaintRequested, self._marcar_desatualizado)
         copia.layer.deleteLater()
         copia.layer = None
-        # Só depois que o QGIS soltar o arquivo
-        QTimer.singleShot(1500, partial(self._apagar_arquivo, caminho))
+        if apagar:
+            # Só depois que o QGIS soltar o arquivo
+            QTimer.singleShot(1500, partial(self._apagar_arquivo, caminho))
 
-    def _descartar_copias(self):
+    def _descartar_copias(self, apagar=True):
         copias, self.copias = list(self.copias.values()), {}
         for c in copias:
-            self._descartar(c)
+            self._descartar(c, apagar=apagar)
 
     # ------------------------------------------------- estilo e seleção
 
@@ -920,8 +1268,25 @@ class CacheLocalPlugin(QObject):
         self.desatualizado = False
         # A cópia atual fica na tela até a nova chegar
         excluidas = self._excluidas()
-        self.fila = [lid for lid, layer in QgsProject.instance().mapLayers().items()
-                     if eh_postgis(layer) and lid not in excluidas]
+        alvo = [lid for lid, layer in QgsProject.instance().mapLayers().items()
+                if eh_postgis(layer) and lid not in excluidas]
+        self.sync_pendentes.update(lid for lid in alvo if lid in self.copias)
+        self.fila = alvo
+        self._redesenhar()
+
+    def limpar_cache_salvo(self):
+        """Remove o cache persistente do projeto e baixa tudo novamente."""
+        if not self.ativo:
+            return
+        self._cancelar_downloads()
+        self._devolver_tela()
+        self._descartar_copias(apagar=True)
+        self.sync_pendentes.clear()
+        self.falhas.clear()
+        self.desatualizado = False
+        if self.pasta_persistente and self.pasta:
+            self._apagar_arquivo(self._caminho_manifesto())
+        self._enfileirar_todas()
         self._redesenhar()
 
     # ------------------------------------------------------ configuração
@@ -948,6 +1313,9 @@ class CacheLocalPlugin(QObject):
                                else Qt.CheckState.Checked)
             lista.addItem(item)
         caixa.addWidget(lista)
+        bt_limpar = QPushButton('Limpar cache salvo e baixar tudo de novo')
+        bt_limpar.clicked.connect(lambda: (self.limpar_cache_salvo(), dlg.reject()))
+        caixa.addWidget(bt_limpar)
         bts = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                | QDialogButtonBox.StandardButton.Cancel)
         bts.accepted.connect(dlg.accept)
