@@ -116,6 +116,10 @@ class CacheLocalPlugin(QObject):
         self.pasta = None
         self.trava = None
         self.conexoes = {}      # id -> [(sinal, slot)]
+        self.sujas = set()      # id de camadas alteradas no banco desde o último cache
+        self.auto_banco = False # True se entrou no banco por gatilho automático
+        self.gw_usado = False   # True se ferramenta Giswater foi usada no modo banco
+        self._ultimo_gw = 0.0
         self.gw_ligados = []
         self._tarefas = []      # referências Python das tarefas em andamento
 
@@ -248,12 +252,14 @@ class CacheLocalPlugin(QObject):
         self._abrir_pasta()
         self.ativo = True
         self.modo = LOCAL
+        self.sujas.clear()
         self._camadas_adicionadas(QgsProject.instance().mapLayers().values())
         self._ligar_giswater()
         self.timer_gw.start()
         # Pode já haver edição em curso quando o plugin é ligado
         if self._em_edicao():
             self.entrar_banco('já existe camada em edição')
+        self._enfileirar_todas()
         self._aplicar()
         self._mostrar_estado()
 
@@ -267,6 +273,9 @@ class CacheLocalPlugin(QObject):
             self._soltar_camada(lid)
         self._devolver_tela()
         self._descartar_copias()
+        self.sujas.clear()
+        self.auto_banco = False
+        self.gw_usado = False
         self.falhas.clear()
         self.modo = LOCAL
         self.desatualizado = False
@@ -329,6 +338,15 @@ class CacheLocalPlugin(QObject):
     def _excluidas(self):
         return set(QgsProject.instance().readListEntry(
             'cache_local_mapa', 'excluidas')[0])
+
+    def _enfileirar_todas(self):
+        """Enfileira todas as camadas PostGIS do projeto que ainda não têm cópia."""
+        excluidas = self._excluidas()
+        for lid, layer in QgsProject.instance().mapLayers().items():
+            if (eh_postgis(layer) and lid not in excluidas
+                    and lid not in self.copias and lid not in self.falhas
+                    and lid not in self.baixando and lid not in self.fila):
+                self.fila.append(lid)
 
     def _aplicar(self, *_):
         """Troca, só na tela, cada camada PostGIS pela cópia correspondente."""
@@ -621,6 +639,8 @@ class CacheLocalPlugin(QObject):
                 continue
             pares = [
                 (layer.editingStarted, partial(self._edicao_iniciada, lid)),
+                (layer.editingStopped, self._edicao_parada),
+                (layer.afterCommitChanges, partial(self._edicao_salva, lid)),
                 (layer.styleChanged, partial(self._estilo_mudou, lid)),
                 (layer.subsetStringChanged, partial(self._rebaixar, lid)),
                 (layer.selectionChanged,
@@ -629,6 +649,9 @@ class CacheLocalPlugin(QObject):
             for sinal, slot in pares:
                 sinal.connect(slot)
             self.conexoes[lid] = pares
+        if self.modo == LOCAL:
+            self._enfileirar_todas()
+            self._andar_fila()
 
     def _soltar_camada(self, lid):
         for sinal, slot in self.conexoes.pop(lid, []):
@@ -656,6 +679,13 @@ class CacheLocalPlugin(QObject):
     def _edicao_iniciada(self, lid):
         layer = QgsProject.instance().mapLayer(lid)
         self.entrar_banco('edição ligada em ' + (layer.name() if layer else lid))
+
+    def _edicao_parada(self, *_):
+        if self.ativo and self.modo == BANCO and self.auto_banco:
+            QTimer.singleShot(300, self._verificar_volta_auto)
+
+    def _edicao_salva(self, lid):
+        self.sujas.add(lid)
 
     # --------------------------------------------------------- Giswater
 
@@ -685,6 +715,8 @@ class CacheLocalPlugin(QObject):
                 if botao is not None and hasattr(botao, 'pressed'):
                     botao.pressed.connect(self._botao_gw)
                 self.gw_ligados.append((ac, marca))
+        if self.ativo and self.modo == BANCO and self.auto_banco:
+            self._verificar_volta_auto()
 
     def _desligar_giswater(self):
         for ac, _marca in self.gw_ligados:
@@ -701,16 +733,24 @@ class CacheLocalPlugin(QObject):
         self.gw_ligados = []
 
     def _botao_gw(self, *_):
+        self._ultimo_gw = time.monotonic()
+        self.gw_usado = True
         self.entrar_banco('ferramenta do Giswater aberta')
 
-    def _ferramenta_trocada(self, nova, *_):
+    def _ferramenta_trocada(self, nova, anterior=None):
         """Cobre ferramentas de mapa abertas por atalho ou por outro diálogo."""
-        if nova is None:
-            return
-        tipo = type(nova)
-        if (tipo.__module__.split('.')[0] == 'giswater'
-                and tipo.__name__ not in GW_CONSULTA):
-            self.entrar_banco('ferramenta do Giswater ativada')
+        if nova is not None:
+            tipo = type(nova)
+            if (tipo.__module__.split('.')[0] == 'giswater'
+                    and tipo.__name__ not in GW_CONSULTA):
+                self._ultimo_gw = time.monotonic()
+                self.gw_usado = True
+                self.entrar_banco('ferramenta do Giswater ativada')
+                return
+        if (self.ativo and self.modo == BANCO and self.auto_banco
+                and anterior is not None
+                and type(anterior).__module__.split('.')[0] == 'giswater'):
+            QTimer.singleShot(300, self._verificar_volta_auto)
 
     @staticmethod
     def _janelas_giswater():
@@ -725,19 +765,37 @@ class CacheLocalPlugin(QObject):
                 if isinstance(l, QgsVectorLayer) and l.isEditable()
                 and l.providerType() == 'postgres']
 
-    def entrar_banco(self, motivo=''):
+    def entrar_banco(self, motivo='', manual=False):
         if not self.ativo or self.modo == BANCO:
             return
         self.modo = BANCO
+        self.auto_banco = not manual
         self._cancelar_downloads()
         self._devolver_tela()
-        # O que foi baixado antes da edição não volta a ser usado
-        self._descartar_copias()
         self._mostrar_estado()
         self._avisar('Mapa ligado direto no banco%s.'
                      % (' (%s)' % motivo if motivo else ''))
 
-    def voltar_local(self):
+    def _giswater_em_uso(self):
+        if self._em_edicao() or self._janelas_giswater():
+            return True
+        ferramenta = self.canvas.mapTool()
+        if ferramenta is not None:
+            tipo = type(ferramenta)
+            if (tipo.__module__.split('.')[0] == 'giswater'
+                    and tipo.__name__ not in GW_CONSULTA):
+                return True
+        return False
+
+    def _verificar_volta_auto(self):
+        if not self.ativo or self.modo != BANCO or not self.auto_banco:
+            return
+        if time.monotonic() - self._ultimo_gw < 2.0:
+            return
+        if not self._giswater_em_uso():
+            self.voltar_local(confirmar_gw=False)
+
+    def voltar_local(self, confirmar_gw=True):
         if not self.ativo or self.modo == LOCAL:
             return True
         editando = self._em_edicao()
@@ -746,7 +804,7 @@ class CacheLocalPlugin(QObject):
                          + ', '.join(l.name() for l in editando),
                          Qgis.Warning, 10)
             return False
-        if self._janelas_giswater():
+        if confirmar_gw and self._janelas_giswater():
             resp = QMessageBox.question(
                 self.iface.mainWindow(), TITULO,
                 'Ainda há janela do Giswater aberta. Voltar mesmo assim?')
@@ -754,9 +812,21 @@ class CacheLocalPlugin(QObject):
                 return False
         if type(self.canvas.mapTool()).__module__.startswith('giswater'):
             self.iface.actionPan().trigger()
+        if self.gw_usado:
+            # Ferramenta do Giswater pode alterar tabelas direto via SQL
+            self._descartar_copias()
+        else:
+            for lid in self.sujas:
+                copia = self.copias.pop(lid, None)
+                if copia:
+                    self._descartar(copia)
+        self.sujas.clear()
+        self.auto_banco = False
+        self.gw_usado = False
         self.modo = LOCAL
         self.falhas.clear()
         self.desatualizado = False
+        self._enfileirar_todas()
         self._aplicar()
         self._mostrar_estado()
         return True
@@ -765,7 +835,7 @@ class CacheLocalPlugin(QObject):
         if self.modo == BANCO:
             self.voltar_local()
         else:
-            self.entrar_banco('escolha manual')
+            self.entrar_banco('escolha manual', manual=True)
 
     def atualizar(self, *_):
         if not self.ativo:
@@ -781,7 +851,8 @@ class CacheLocalPlugin(QObject):
         self.desatualizado = False
         # A cópia atual fica na tela até a nova chegar
         excluidas = self._excluidas()
-        self.fila = [i for i in self.copias if i not in excluidas]
+        self.fila = [lid for lid, layer in QgsProject.instance().mapLayers().items()
+                     if eh_postgis(layer) and lid not in excluidas]
         self._redesenhar()
 
     # ------------------------------------------------------ configuração
@@ -829,4 +900,5 @@ class CacheLocalPlugin(QObject):
                 self._devolver_tela()
                 self._descartar(copia)
         if self.ativo and self.modo == LOCAL:
+            self._enfileirar_todas()
             self._redesenhar()
