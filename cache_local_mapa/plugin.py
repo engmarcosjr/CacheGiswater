@@ -27,6 +27,8 @@ from qgis.core import (
     QgsVectorFileWriterTask, QgsVectorLayer)
 
 TITULO = 'CacheGiswater'
+REPO_URL = ('https://github.com/engmarcosjr/Plugin-QGIS/'
+            'releases/latest/download/plugins.xml')
 LOCAL, BANCO = 'local', 'banco'
 MAX_SIMULTANEOS = 3
 MAX_SELECAO = 5000
@@ -178,6 +180,7 @@ class CacheLocalPlugin(QObject):
         self.canvas.layersChanged.connect(self._aplicar)
         self.canvas.mapToolSet.connect(self._ferramenta_trocada)
 
+        self._registrar_repositorio()
         self._limpar_sessoes_antigas()
         self._mostrar_estado()
         if projeto.mapLayers():
@@ -197,6 +200,14 @@ class CacheLocalPlugin(QObject):
         for ac in (self.ac_atualizar, self.ac_modo, self.ac_config):
             self.iface.removePluginMenu('CacheGiswater', ac)
         self.barra.deleteLater()
+
+    @staticmethod
+    def _registrar_repositorio():
+        s = QgsSettings()
+        chave = 'app/plugin_repositories/CacheGiswater'
+        if s.value(chave + '/url', '') != REPO_URL:
+            s.setValue(chave + '/url', REPO_URL)
+            s.setValue(chave + '/enabled', True)
 
     @staticmethod
     def _desligar(sinal, slot):
