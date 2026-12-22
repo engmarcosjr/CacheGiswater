@@ -1,0 +1,91 @@
+name: Publicar Plugin QGIS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cache_local_mapa/**'
+      - '.github/workflows/release-qgis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Gerar ZIP e plugins.xml
+        id: build
+        run: |
+          python3 - <<'EOF'
+          import configparser, os, zipfile, xml.etree.ElementTree as ET
+
+          cfg = configparser.ConfigParser()
+          cfg.read('cache_local_mapa/metadata.txt', encoding='utf-8')
+          g = cfg['general']
+          ver = g['version'].strip()
+          tag = f'v{ver}'
+          zip_name = f'cache_local_mapa-{ver}.zip'
+
+          os.makedirs('dist', exist_ok=True)
+          zip_path = os.path.join('dist', zip_name)
+          with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk('cache_local_mapa'):
+                  if '__pycache__' in root:
+                      continue
+                  for f in sorted(files):
+                      if f.endswith('.pyc'):
+                          continue
+                      full = os.path.join(root, f)
+                      zf.write(full, os.path.relpath(full, '.'))
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          dl_url = f'https://github.com/{repo}/releases/download/{tag}/{zip_name}'
+
+          plugins = ET.Element('plugins')
+          pl = ET.SubElement(plugins, 'pyqgis_plugin', {
+              'name': g.get('name', 'Cache Local do Mapa'),
+              'version': ver,
+          })
+          campos = {
+              'description': g.get('description', ''),
+              'about': g.get('about', ''),
+              'version': ver,
+              'qgis_minimum_version': g.get('qgisMinimumVersion', '3.22'),
+              'qgis_maximum_version': g.get('qgisMaximumVersion', '4.99'),
+              'homepage': f'https://github.com/{repo}',
+              'file_name': zip_name,
+              'icon': g.get('icon', 'icon.svg'),
+              'author_name': g.get('author', ''),
+              'download_url': dl_url,
+              'experimental': g.get('experimental', 'False'),
+              'deprecated': 'False',
+          }
+          for k, v in campos.items():
+              el = ET.SubElement(pl, k)
+              el.text = v
+
+          ET.indent(plugins, space='  ')
+          xml_bytes = ET.tostring(plugins, encoding='utf-8', xml_declaration=True)
+          with open('dist/plugins.xml', 'wb') as out:
+              out.write(xml_bytes + b'\n')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as gh_out:
+              gh_out.write(f'tag={tag}\n')
+              gh_out.write(f'zip_path={zip_path}\n')
+          EOF
+
+      - name: Publicar Release no GitHub
+        uses: softprops/action-github-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: ${{ steps.build.outputs.tag }}
+          make_latest: true
+          files: |
+            ${{ steps.build.outputs.zip_path }}
+            dist/plugins.xml
