@@ -4,7 +4,7 @@ Responder em português do Brasil. Código, comentários e textos de tela també
 
 ## Problema
 
-O QGIS consulta o PostGIS a cada zoom ou movimento do mapa. Na Saneago, o servidor do banco é remoto e a latência é alta, então navegar na rede de água pelo Giswater 3.6 fica lento.
+O QGIS consulta o PostGIS a cada zoom ou movimento do mapa. Quando o servidor do banco é remoto e a latência é alta, navegar na rede de água pelo Giswater 3.6 fica lento.
 
 ## Objetivo
 
