@@ -2,7 +2,7 @@
 name=CacheGiswater
 description=Navega no mapa por uma cópia local somente leitura e edita sempre direto no PostGIS (compatível com Giswater 3.6)
 about=Baixa as camadas PostGIS visíveis para arquivos temporários e desenha a tela a partir deles, evitando uma consulta ao banco a cada zoom ou movimento. Ao abrir uma ferramenta de edição do Giswater, ou ligar a edição de uma camada, a tela volta para o banco. A cópia nunca entra no projeto e nunca é enviada ao banco.
-version=1.6
+version=1.7
 qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True

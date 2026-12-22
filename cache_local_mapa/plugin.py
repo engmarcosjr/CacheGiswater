@@ -19,8 +19,8 @@ from functools import partial
 from qgis.PyQt.QtCore import QDateTime, QLockFile, QObject, Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (
-    QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QToolBar,
+    QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QDockWidget,
+    QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QToolBar,
     QVBoxLayout)
 from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import (
@@ -154,9 +154,21 @@ def buscar_delta_no_banco(task, fonte, chave, col_upd, ultimo_upd,
     req_ids.setSubsetOfAttributes([idx_pk])
     ids_banco = {str(f[chave]) for f in camada.getFeatures(req_ids)}
     removidos = chaves_locais - ids_banco
+    faltando = ids_banco - chaves_locais
+
+    # Outra cidade ou recorte grande ainda não presente no cache local
+    if len(faltando) > 500:
+        return {'mesclar_completo': True}
 
     max_upd = _fmt_data(camada.maximumValue(idx_upd)) or ultimo_upd
     filtro = "\"%s\" >= '%s'" % (col_upd, ultimo_upd.replace("'", "''"))
+    if faltando:
+        tipo_pk = camada.fields().at(idx_pk).type()
+        if tipo_pk in (2, 4, 6):  # Int / LongLong
+            lista_pk = ','.join(faltando)
+        else:
+            lista_pk = ','.join("'%s'" % p.replace("'", "''") for p in faltando)
+        filtro = '(%s) OR ("%s" IN (%s))' % (filtro, chave, lista_pk)
     req_upd = QgsFeatureRequest().setFilterExpression(filtro)
     if campos_baixar is not None:
         idxs = [camada.fields().indexOf(c) for c in campos_baixar
@@ -769,6 +781,11 @@ class CacheLocalPlugin(QObject):
                 original.name(), res['erro']), Qgis.Warning)
             self._andar_fila()
             return
+        if res.get('mesclar_completo'):
+            self.mesclar.add(lid)
+            self._baixar(original)
+            self._andar_fila()
+            return
         if res.get('completo'):
             self._baixar(original)
             self._andar_fila()
@@ -1231,10 +1248,18 @@ class CacheLocalPlugin(QObject):
                 and type(anterior).__module__.split('.')[0] == 'giswater'):
             QTimer.singleShot(300, self._verificar_volta_auto)
 
-    @staticmethod
-    def _janelas_giswater():
-        return [w for w in QApplication.topLevelWidgets() if w.isVisible()
-                and type(w).__module__.split('.')[0] == 'giswater']
+    def _janelas_giswater(self):
+        abertas = [w for w in QApplication.topLevelWidgets() if w.isVisible()
+                   and type(w).__module__.split('.')[0] == 'giswater']
+        for dock in self.iface.mainWindow().findChildren(QDockWidget):
+            if not dock.isVisible():
+                continue
+            w = dock.widget()
+            if (dock.objectName() == 'qgis_form_docker'
+                    or (w is not None
+                        and type(w).__module__.split('.')[0] == 'giswater')):
+                abertas.append(dock)
+        return abertas
 
     # ------------------------------------------------------------- modos
 
