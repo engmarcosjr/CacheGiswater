@@ -308,13 +308,16 @@ class CacheLocalPlugin(QObject):
         if s.value(chave + '/url', '') != REPO_URL:
             s.setValue(chave + '/url', REPO_URL)
             s.setValue(chave + '/enabled', True)
-            try:
-                import pyplugin_installer
+        try:
+            import pyplugin_installer
+            from pyplugin_installer.installer_data import repositories
+            if 'CacheGiswater' not in repositories.all():
+                repositories.load()
                 inst = pyplugin_installer.instance()
-                if inst is not None:
-                    inst.repositories.load()
-            except Exception:
-                pass
+                if inst is not None and hasattr(inst, 'reloadAndExportData'):
+                    inst.reloadAndExportData()
+        except Exception:
+            pass
 
     @staticmethod
     def _desligar(sinal, slot):
