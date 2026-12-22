@@ -27,7 +27,7 @@ from qgis.core import (
     QgsVectorFileWriterTask, QgsVectorLayer)
 
 TITULO = 'CacheGiswater'
-REPO_URL = ('https://github.com/engmarcosjr/Plugin-QGIS/'
+REPO_URL = ('https://github.com/engmarcosjr/CacheGiswater/'
             'releases/latest/download/plugins.xml')
 LOCAL, BANCO = 'local', 'banco'
 MAX_SIMULTANEOS = 3
